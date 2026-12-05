@@ -17,6 +17,8 @@ ureq = "3"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+# clipdeck's image previews
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 
 [profile.release]
 opt-level = 3

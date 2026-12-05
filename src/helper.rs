@@ -474,6 +474,7 @@ pub fn dispatch(request: &Value) -> Res<Value> {
             Ok(Value::Array(clipboards::cliphist_history(limit, text)?))
         }
         "clipboard-entry" => clipboards::cliphist_entry(value),
+        "clipboard-thumbs" => clipboards::cliphist_thumbs(value),
         "status" => status(value),
         "vpn-connect" | "vpn-disconnect" | "vpn-reconnect" | "vpn-relay" => vpn_action(&action[4..], value),
         "processes" => procs::collect(),

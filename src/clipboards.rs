@@ -156,6 +156,31 @@ mod wayland {
         Ok(json!({"data": util::b64(&data), "bytes": data.len()}))
     }
 
+    /// A w×h preview of an image (scaled to cover, centre-cropped): JPEG, or PNG when it has
+    /// transparency. None when the bytes aren't an image it can read.
+    pub fn thumbnail(data: &[u8], w: u32, h: u32) -> Option<Vec<u8>> {
+        use image::codecs::jpeg::JpegEncoder;
+        let img = image::load_from_memory(data).ok()?;
+        let thumb = img.resize_to_fill(w.max(1), h.max(1), image::imageops::FilterType::Triangle);
+        let mut out = Vec::new();
+        if thumb.color().has_alpha() && thumb.to_rgba8().pixels().any(|p| p[3] < 255) {
+            thumb.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).ok()?;
+        } else {
+            thumb.to_rgb8().write_with_encoder(JpegEncoder::new_with_quality(&mut out, 85)).ok()?;
+        }
+        Some(out)
+    }
+
+    /// Previews of image history entries: {"ids": [..], "w": n, "h": n} -> {"<id>": base64}.
+    pub fn cliphist_thumbs(value: &Value) -> Res<Value> {
+        let ids: Vec<u64> = util::ja(value, "ids").iter().filter_map(Value::as_u64).take(200).collect();
+        let size = |key: &str, fallback: u64| value[key].as_u64().unwrap_or(fallback).clamp(16, 1024) as u32;
+        let (w, h) = (size("w", 224), size("h", 126));
+        let thumbs = util::par_map(&ids, util::workers(), |&id| cliphist_decode(id).ok().and_then(|raw| thumbnail(&raw, w, h)));
+        let map = ids.iter().zip(thumbs).filter_map(|(id, t)| t.map(|t| (id.to_string(), Value::String(util::b64(&t))))).collect();
+        Ok(Value::Object(map))
+    }
+
     /// Put bytes on the Wayland clipboard. wl-copy leaves a child behind to serve the selection and
     /// it inherits stderr: a pipe there would never reach EOF, so errors go to a file instead.
     pub fn wl_copy(data: &[u8], mime: Option<&str>, clear: bool, env: Option<&Env>) -> Res<()> {

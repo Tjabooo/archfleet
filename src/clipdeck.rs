@@ -47,6 +47,20 @@ fn state_path() -> PathBuf {
 fn cache_dir() -> PathBuf {
     std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).unwrap_or_else(|| util::home().join(".cache")).join("clipdeck")
 }
+/// Image previews: drawn THUMB_W×THUMB_H, made at twice that so they stay sharp.
+const THUMB_W: u32 = 112;
+const THUMB_H: u32 = 63;
+/// In RAM ($XDG_RUNTIME_DIR, this user only), like the state file: gone at logout.
+fn thumb_dir() -> PathBuf {
+    util::runtime_dir().join("clipdeck-thumbs")
+}
+/// Named after the machine, the entry and its preview line, so a reused id gets a new file.
+fn thumb_path(alias: &str, item: &Value) -> PathBuf {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::hash::DefaultHasher::new();
+    (alias, util::jtext(&item["id"]), item["label"].as_str().unwrap_or("")).hash(&mut hasher);
+    thumb_dir().join(format!("{:016x}", hasher.finish()))
+}
 fn closed() -> Value {
     json!({"open": false, "page": 0, "cols": []})
 }
@@ -79,7 +93,8 @@ fn eww_config() -> PathBuf {
 
 /// eww reads "\n" in a label as a line break, so backslashes become a look-alike.
 fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ").replace('\\', "⧵")
+    // U+FFFC is the "object here" stand-in Windows history puts around images
+    text.replace('\u{FFFC}', " ").split_whitespace().collect::<Vec<_>>().join(" ").replace('\\', "⧵")
 }
 
 /// cliphist's one-line preview -> (label, is_image).
@@ -274,6 +289,105 @@ fn forget() {
     }
 }
 
+// ---------- image previews ----------
+
+/// Image entries of a Linux column that have no preview yet, newest first.
+fn missing_thumbs(col: &Value) -> Vec<(u64, PathBuf)> {
+    let alias = col["alias"].as_str().unwrap_or("");
+    util::ja(col, "items")
+        .iter()
+        .filter(|it| it["img"] == true)
+        .filter_map(|it| Some((it["id"].as_u64()?, thumb_path(alias, it))))
+        .filter(|(_, path)| !path.exists())
+        .collect()
+}
+
+fn store_thumb(path: &std::path::Path, data: &[u8]) {
+    let dir = thumb_dir();
+    if std::fs::create_dir_all(&dir).is_ok() {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        let _ = util::write_private(path, data);
+    }
+}
+
+/// Rewrite the state as it is, so the overlay picks up new preview files.
+fn redraw() {
+    changing(|state| {
+        if state["open"] == true {
+            save(state);
+        }
+    });
+}
+
+/// This machine's previews: the first page first, so what's on screen fills in at once.
+fn local_thumbs(col: &Value) {
+    let missing = missing_thumbs(col);
+    let first_page = util::ja(col, "items").iter().take(PER_COLUMN).filter(|it| it["img"] == true).count().min(missing.len());
+    for chunk in [&missing[..first_page], &missing[first_page..]] {
+        if chunk.is_empty() || load()["open"] != true {
+            continue;
+        }
+        util::par_map(chunk, util::workers(), |(id, path)| {
+            if let Some(thumb) = clipboards::cliphist_decode(*id).ok().and_then(|raw| clipboards::thumbnail(&raw, THUMB_W * 2, THUMB_H * 2)) {
+                store_thumb(path, &thumb);
+            }
+        });
+        redraw();
+    }
+}
+
+/// Another Arch machine's previews, made over there (an older helper just doesn't answer).
+fn remote_thumbs(col: &Value, node: &Node) {
+    let missing = missing_thumbs(col);
+    if missing.is_empty() || !node.linux() {
+        return;
+    }
+    let ids: Vec<u64> = missing.iter().map(|(id, _)| *id).collect();
+    let Ok(thumbs) = backend::call(node, "clipboard-thumbs", json!({"ids": ids, "w": THUMB_W * 2, "h": THUMB_H * 2})) else { return };
+    let mut stored = false;
+    for (id, path) in &missing {
+        if let Some(data) = thumbs[id.to_string()].as_str().and_then(|b| util::unb64(b).ok()) {
+            store_thumb(path, &data);
+            stored = true;
+        }
+    }
+    if stored {
+        redraw();
+    }
+}
+
+/// Delete previews nothing on screen uses any more (entries that left the history).
+fn prune_thumbs() {
+    let state = load();
+    if state["open"] != true {
+        return;
+    }
+    let keep: std::collections::HashSet<PathBuf> = util::ja(&state, "cols")
+        .iter()
+        .flat_map(|c| {
+            let alias = c["alias"].as_str().unwrap_or("");
+            util::ja(c, "items").iter().filter(|it| it["img"] == true).map(move |it| thumb_path(alias, it))
+        })
+        .collect();
+    if let Ok(dir) = std::fs::read_dir(thumb_dir()) {
+        for entry in dir.flatten() {
+            if !keep.contains(&entry.path()) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+/// "▣ PNG 517×319 · 29 KiB" -> ("PNG 517×319", "29 KiB").
+fn image_meta(label: &str) -> (String, String) {
+    let label = label.trim_start_matches('▣').trim();
+    match label.split_once(" · ") {
+        Some((dims, size)) => (dims.to_string(), size.to_string()),
+        None => (label.to_string(), String::new()),
+    }
+}
+
 // ---------- state shared with `pick`, `page` and the eww stream ----------
 
 fn save(state: &Value) {
@@ -337,7 +451,16 @@ fn for_eww(state: &Value) -> Value {
             } else {
                 String::new()
             };
-            let items: Vec<Value> = shown.iter().map(|it| json!({"key": it["key"], "label": it["label"], "img": it["img"]})).collect();
+            let alias = c["alias"].as_str().unwrap_or("");
+            let items: Vec<Value> = shown
+                .iter()
+                .map(|it| {
+                    let thumb = if it["img"] == true { Some(thumb_path(alias, it)).filter(|p| p.exists()) } else { None };
+                    let (dims, size) = if it["img"] == true { image_meta(it["label"].as_str().unwrap_or("")) } else { Default::default() };
+                    json!({"key": it["key"], "label": it["label"], "img": it["img"],
+                           "thumb": thumb.map(|p| p.to_string_lossy().to_string()).unwrap_or_default(), "dims": dims, "size": size})
+                })
+                .collect();
             json!({"name": c["name"], "kind": c["kind"], "state": c["state"], "note": note, "span": span, "items": items})
         })
         .collect();
@@ -486,6 +609,8 @@ fn show() -> i32 {
 
     let lock = Mutex::new(());
     std::thread::scope(|scope| {
+        let first = &cols[0];
+        scope.spawn(move || local_thumbs(first));
         for (index, (col, node)) in cols.iter().zip(order.iter()).enumerate().skip(1) {
             let lock = &lock;
             scope.spawn(move || {
@@ -500,17 +625,23 @@ fn show() -> i32 {
                     }
                     Err(error) => offline(&mut fetched, &error), // keeps the cached copy, if any
                 }
-                let _guard = lock.lock();
-                changing(|current| {
-                    // merge into what's on disk now: the page may have been flipped meanwhile
-                    if current["open"] == true && util::ja(current, "cols").len() > index {
-                        current["cols"][index] = fetched;
-                        save(current);
-                    }
-                });
+                {
+                    let _guard = lock.lock();
+                    changing(|current| {
+                        // merge into what's on disk now: the page may have been flipped meanwhile
+                        if current["open"] == true && util::ja(current, "cols").len() > index {
+                            current["cols"][index] = fetched.clone();
+                            save(current);
+                        }
+                    });
+                }
+                if fetched["state"] == "ok" {
+                    remote_thumbs(&fetched, node);
+                }
             });
         }
     });
+    prune_thumbs();
     0
 }
 
@@ -626,6 +757,24 @@ mod tests {
         assert_eq!(describe("[[ binary data 12 KiB png 10x20 ]]"), ("▣ PNG 10×20 · 12 KiB".into(), true));
         assert_eq!(describe("  a\\b  \n c"), ("a⧵b c".into(), false));
         assert_eq!(describe(""), ("(blank space)".into(), false));
+        assert_eq!(describe("\u{FFFC}PNG \u{FFFC}"), ("PNG".into(), false));
+    }
+
+    #[test]
+    fn image_meta_splits() {
+        assert_eq!(image_meta("▣ PNG 10×20 · 12 KiB"), ("PNG 10×20".into(), "12 KiB".into()));
+        assert_eq!(image_meta("▣ Windows image"), ("Windows image".into(), String::new()));
+    }
+
+    #[test]
+    fn thumbnails_cover_the_box() {
+        let img = image::RgbImage::from_pixel(400, 100, image::Rgb([200, 80, 20]));
+        let mut png = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let thumb = clipboards::thumbnail(&png, 224, 126).unwrap();
+        let back = image::load_from_memory(&thumb).unwrap();
+        assert_eq!((back.width(), back.height()), (224, 126));
+        assert!(clipboards::thumbnail(b"not an image", 10, 10).is_none());
     }
 
     #[test]
