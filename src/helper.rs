@@ -236,6 +236,37 @@ fn disk_usage(path: &str) -> (u64, u64) {
     (used, total)
 }
 
+/// Every real filesystem: a /dev device mounted outside /boot and /efi, once per device.
+/// "/" comes first, then the fullest (the dashboard shows the first three).
+fn disks(mounts: &str) -> Vec<Value> {
+    let mut seen = std::collections::HashSet::new();
+    let mut list: Vec<(String, u64, u64)> = Vec::new();
+    let mut lines: Vec<(&str, &str)> = mounts
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            Some((parts.next()?, parts.next()?))
+        })
+        .collect();
+    lines.sort_by_key(|(_, mount)| *mount != "/"); // "/" before a bind mount of the same device
+    for (device, mount) in lines {
+        let skip = !device.starts_with("/dev/") || device.starts_with("/dev/loop") || mount.starts_with("/boot") || mount.starts_with("/efi");
+        if skip || !seen.insert(device) {
+            continue;
+        }
+        let (used, total) = disk_usage(mount);
+        if total > 0 {
+            let name = if mount == "/" { "/" } else { mount.rsplit('/').next().unwrap_or(mount) };
+            list.push((name.to_string(), used, total));
+        }
+    }
+    list.sort_by(|a, b| {
+        let full = |d: &(String, u64, u64)| d.1 as f64 / d.2 as f64;
+        (a.0 != "/").cmp(&(b.0 != "/")).then(full(b).total_cmp(&full(a)))
+    });
+    list.into_iter().map(|(name, used, total)| json!({"name": name, "used": used, "total": total})).collect()
+}
+
 fn batteries() -> Vec<Value> {
     let mut list = Vec::new();
     let Ok(dir) = std::fs::read_dir("/sys/class/power_supply") else { return list };
@@ -298,6 +329,10 @@ pub fn status(options: &Value) -> Res<Value> {
     let cpu = if total > 0 { ((1.0 - idle as f64 / total as f64) * 1000.0).round() / 10.0 } else { 0.0 };
     let (memory_used, memory_total) = meminfo();
     let (disk_used, disk_total) = disk_usage("/");
+    let mut all_disks = disks(&read("/proc/self/mounts"));
+    if all_disks.is_empty() {
+        all_disks.push(json!({"name": "/", "used": disk_used, "total": disk_total}));
+    }
     let mut load = [0f64; 3];
     unsafe { libc::getloadavg(load.as_mut_ptr(), 3) };
     let uptime: f64 = read("/proc/uptime").split_whitespace().next().and_then(|v| v.parse().ok()).unwrap_or(0.0);
@@ -308,7 +343,7 @@ pub fn status(options: &Value) -> Res<Value> {
         "uptime": uptime, "load": load, "battery": batteries(),
         "net_rx": after.net.0.saturating_sub(before.net.0) as f64 / elapsed,
         "net_tx": after.net.1.saturating_sub(before.net.1) as f64 / elapsed,
-        "last_upgrade": last_upgrade(), "disks": [{"name": "/", "used": disk_used, "total": disk_total}],
+        "last_upgrade": last_upgrade(), "disks": all_disks,
         "vpn": vpn_status(options.get("vpn_state").and_then(Value::as_str)),
         "npu": npu_status(),
     });
@@ -533,5 +568,17 @@ mod tests {
         let s = status(&Value::Null).unwrap();
         assert!(s["memory_total"].as_u64().unwrap() > 0);
         assert!(s["cpu"].is_number());
+        assert_eq!(s["disks"][0]["name"], "/");
+    }
+
+    #[test]
+    fn disks_are_real_filesystems_once() {
+        let mounts = "proc /proc proc rw 0 0\n/dev/x1 /boot vfat rw 0 0\n/dev/loop0 /tmp squashfs ro 0 0\ntmpfs /tmp tmpfs rw 0 0\n\
+                      /dev/x2 /tmp ext4 rw 0 0\n/dev/x2 / ext4 rw 0 0\n/dev/x3 /proc ext4 rw 0 0\n/dev/x4 /no/such/mount ext4 rw 0 0\nshort\n";
+        let list = disks(mounts);
+        let names: Vec<&str> = list.iter().map(|d| d["name"].as_str().unwrap()).collect();
+        assert_eq!(names[0], "/"); // not "tmp": the same device, mounted twice
+        assert!(!names.contains(&"tmp") && !names.contains(&"boot") && !names.contains(&"mount"));
+        assert!(list.iter().all(|d| d["total"].as_u64().unwrap() > 0));
     }
 }

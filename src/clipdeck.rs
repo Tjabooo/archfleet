@@ -215,6 +215,14 @@ fn offline(col: &mut Value, error: &str) {
     } else {
         util::cut(error, 80)
     });
+    if lower.contains("command not found") {
+        // It answered and has no clipboard tools, so it has no history: a cached one is from an
+        // earlier install (a server that used to run Windows) and must not be offered for pasting.
+        col["items"] = json!([]);
+        col["cached"] = json!(false);
+        let _ = std::fs::remove_file(cache_file(col["alias"].as_str().unwrap_or("")));
+        return;
+    }
     if col["cached"] == true && !util::ja(col, "items").is_empty() {
         col["note"] =
             json!(format!("{} · showing its history from {}", if asleep { "offline" } else { "unreachable" }, ago(col["saved"].as_f64().unwrap_or(0.0))));
@@ -758,6 +766,20 @@ mod tests {
         assert_eq!(describe("  a\\b  \n c"), ("a⧵b c".into(), false));
         assert_eq!(describe(""), ("(blank space)".into(), false));
         assert_eq!(describe("\u{FFFC}PNG \u{FFFC}"), ("PNG".into(), false));
+    }
+
+    #[test]
+    fn offline_keeps_a_cached_history_only_for_a_machine_that_can_have_one() {
+        let cached = json!({"alias": "archfleet-test-no-such-machine", "cached": true, "saved": util::now_secs(), "items": [{"label": "old"}]});
+        let mut asleep = cached.clone();
+        offline(&mut asleep, "ssh: connect to host 10.0.0.9 port 22: No route to host");
+        assert_eq!(util::ja(&asleep, "items").len(), 1);
+        assert!(asleep["note"].as_str().unwrap().starts_with("offline · showing its history"));
+        let mut no_tools = cached.clone();
+        offline(&mut no_tools, "cliphist: command not found");
+        assert!(util::ja(&no_tools, "items").is_empty());
+        assert_eq!(no_tools["cached"], false);
+        assert_eq!(no_tools["note"], "cliphist: command not found");
     }
 
     #[test]

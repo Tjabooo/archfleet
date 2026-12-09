@@ -44,6 +44,10 @@ pub fn run(argv: &[String], input: Option<&[u8]>, timeout: Duration, env: Option
     if let Some(env) = env {
         command.envs(env.iter().map(|(k, v)| (k, v)));
     }
+    // Its own process group, so a timeout can end what it started too: a shell's children keep the
+    // pipes open, and the readers below would wait for them long after the shell itself is gone.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
     let mut child = command.spawn().map_err(|e| spawn_error(program, e))?;
     let writer = input.map(|data| {
         let mut stdin = child.stdin.take().expect("stdin piped");
@@ -69,6 +73,10 @@ pub fn run(argv: &[String], input: Option<&[u8]>, timeout: Duration, env: Option
     let status = match status {
         Some(status) => status,
         None => {
+            #[cfg(unix)]
+            unsafe {
+                libc::kill(-(child.id() as i32), libc::SIGKILL);
+            }
             let _ = child.kill();
             child.wait().map_err(|e| e.to_string())?
         }
@@ -461,5 +469,14 @@ mod tests {
         assert_eq!(out.err(), "err");
         let out = run(&args(&["sleep", "5"]), None, secs(0.2), None).unwrap();
         assert!(out.timed_out);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_timeout_ends_what_the_command_started() {
+        let started = std::time::Instant::now();
+        let out = run(&args(&["sh", "-c", "sleep 30 & sleep 30"]), None, secs(0.3), None).unwrap();
+        assert!(out.timed_out);
+        assert!(started.elapsed() < secs(10.0), "waited for the shell's children");
     }
 }
